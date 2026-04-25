@@ -3,7 +3,7 @@
 	url = https://github.com/OpenXiangShan-Nanhu/rocket-chip
 [submodule "xs-utils"]
 	path = xs-utils
-	url = https://github.com/OpenXiangShan-Nanhu/xs-utils
+	url = https://git.rvnpu.cn/rvnpu/xs-utils.git
 [submodule "chisel"]
 	path = chisel
 	url = https://github.com/OpenXiangShan-Nanhu/chisel.git
