@@ -6,19 +6,20 @@ import freechips.rocketchip.util.{AsyncBundle, AsyncQueueParams}
 
 package object axi {
   case class AxiParams(
-    addrBits: Int = 48,
-    idBits: Int = 12,
-    userBits: Int = 0,
-    dataBits: Int = 256,
-    attr: String = "",
-    lenBits: Int = 8,
-    sizeBits: Int = 3,
-    burstBits: Int = 2,
-    cacheBits: Int = 4,
-    lockBits: Int = 1,
-    qosBits: Int = 4,
-    regionBits: Int = 4,
-    lastBits:Int = 1
+    addrBits: Int = 48,   // 地址总线宽度，对应 AWADDR(AW通道) / ARADDR(AR通道)
+    idBits: Int = 12,     // 事务ID宽度，对应 AWID/ARID(AW/AR通道发出) / BID(B通道返回) / RID(R通道返回)；Xbar中高位存master编号
+    userBits: Int = 0,    // 用户自定义扩展信号宽度，默认0表示不用；五个通道均有对应USER信号，Xbar透传
+    dataBits: Int = 256,  // 数据总线宽度，对应 WDATA(W通道) / RDATA(R通道)
+    attr: String = "",    // 非AXI协议字段，Chisel代码给这组参数贴的标签，用于调试和RTL命名
+    lenBits: Int = 8,     // burst长度字段宽度，对应 AWLEN/ARLEN(AW/AR通道)；实际传输拍数 = 值+1，8位最多256拍
+    sizeBits: Int = 3,    // 每拍有效字节数编码宽度，对应 AWSIZE/ARSIZE(AW/AR通道)；实际字节数 = 2^值（0→1B, 5→32B）
+    burstBits: Int = 2,   // burst类型字段宽度，对应 AWBURST/ARBURST(AW/AR通道)；00=FIXED 01=INCR 10=WRAP，Xbar透传
+    cacheBits: Int = 4,   // 缓存属性字段宽度，对应 AWCACHE/ARCACHE(AW/AR通道)；描述事务是否可缓存/缓冲，Xbar透传
+    lockBits: Int = 1,    // 原子操作标志宽度，对应 AWLOCK/ARLOCK(AW/AR通道)；1=独占访问（用于mutex/LR-SC），Xbar透传
+    qosBits: Int = 4,     // 服务质量优先级宽度，对应 AWQOS/ARQOS(AW/AR通道)；0-15值越大优先级越高，Xbar透传
+    regionBits: Int = 4,  // 地址区域标识宽度，对应 AWREGION/ARREGION(AW/AR通道)；同一地址空间划分最多16个逻辑区域，Xbar透传
+    lastBits: Int = 1,    // burst结束标志宽度，对应 WLAST(W通道) / RLAST(R通道)；为1表示当前拍是burst最后一拍；0=AXI-Lite无此信号
+    atomicBits: Int = 6   // AXI5新增：原子操作类型字段宽度，对应 AWATOP(AW通道)；6位编码原子操作类型，Xbar透传
   )
 
   def AxiSlvParamsCalc(in: Seq[AxiParams]): AxiParams = {
@@ -34,6 +35,7 @@ package object axi {
       lockBits = in.map(_.lockBits).max,
       qosBits = in.map(_.qosBits).max,
       regionBits = in.map(_.regionBits).max,
+      atomicBits = in.map(_.atomicBits).max,
     )
   }
 
@@ -66,7 +68,9 @@ package object axi {
     val user = UInt(params.userBits.W)
   }
 
-  class AWFlit(params: AxiParams) extends AXFlit(params)
+  class AWFlit(params: AxiParams) extends AXFlit(params) {
+    val atop = UInt(params.atomicBits.W)
+  }
 
   class ARFlit(params: AxiParams) extends AXFlit(params)
 

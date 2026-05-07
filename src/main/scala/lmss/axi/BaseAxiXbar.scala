@@ -6,7 +6,7 @@ import xs.utils.ResetRRArbiter
 import xs.utils.queue.FastQueue
 import lmss.param.{LmssParamsKey, PortParams}
 
-abstract class BaseAxiXbar(mstParams:Seq[AxiParams], memParams: Seq[PortParams]) extends Module {
+abstract class BaseAxiXbar(mstParams:Seq[AxiParams], memParams: Seq[PortParams], connMatrix: Seq[Seq[Boolean]] = Nil) extends Module {
   def slvMatchersSeq: Seq[UInt => Bool]
   def addrMatchSlvs(addr: UInt): UInt = {
     val hits: Vec[Bool] = VecInit(memParams.map {port =>
@@ -23,7 +23,14 @@ abstract class BaseAxiXbar(mstParams:Seq[AxiParams], memParams: Seq[PortParams])
   private lazy val extraBitsRange = (slvIdBits - 1, mstMaxIdBits)
   private lazy val mstSize = mstParams.length
   private lazy val slvSize = slvParams.length
-
+  private lazy val effectiveConnMat = if(connMatrix.isEmpty) Seq.fill(mstSize)(Seq.fill(slvSize)(true)) 
+                                      else {
+                                        require(connMatrix.length == mstSize, s"connMatrix rows ${connMatrix.length} != mstSize $mstSize")
+                                        require(connMatrix.forall(_.length == slvSize), s"connMatrix cols must all equal slvSize $slvSize")
+                                        connMatrix
+                                      }
+  private lazy val decErrHandlers = mstParams.map(params => Module(new DecErrHandler(params)))
+  private lazy val decErrRHandlers = mstParams.map(params => Module(new DecErrRHandler(params)))
   lazy val io = IO(new Bundle {
     val upstream = MixedVec(mstParams.map(params => Flipped(new AxiBundle(params))))
     val downstream = MixedVec(slvParams.map(params => new AxiBundle(params)))
@@ -68,10 +75,10 @@ abstract class BaseAxiXbar(mstParams:Seq[AxiParams], memParams: Seq[PortParams])
       for(midx <- mstParams.indices) {
         val wreq = io.upstream(midx).aw
         val ain = arb.io.in(midx)
-        ain.valid := wreq.valid && slvMatchersSeq(sidx)(wreq.bits.addr) && wSlvOrderVec(midx).io.enq.ready
+        ain.valid := wreq.valid && slvMatchersSeq(sidx)(wreq.bits.addr) && wSlvOrderVec(midx).io.enq.ready && effectiveConnMat(midx)(sidx).B
         ain.bits := wreq.bits
         if(mstSize > 1) ain.bits.id := Cat(midx.U(extraIdBits.W), wreq.bits.id.asTypeOf(UInt(mstMaxIdBits.W)))
-        awDnStrmRdyMat(midx)(sidx) := ain.ready && slvMatchersSeq(sidx)(wreq.bits.addr)
+        awDnStrmRdyMat(midx)(sidx) := ain.ready && slvMatchersSeq(sidx)(wreq.bits.addr) && effectiveConnMat(midx)(sidx).B
         wDnStrmRdyMat(midx)(sidx) := wQueue.io.enq.ready && recordQueue.io.deq.valid && recordQueue.io.deq.bits(midx) && wSlvOrderVec(midx).io.deq.valid && wSlvOrderVec(midx).io.deq.bits(sidx)
         when(wreq.valid) {
           assert(PopCount(awDnStrmRdyMat(midx)) <= 1.U, s"AW channel downstream ready mat matrix! @ master $midx row $sidx")
@@ -82,11 +89,23 @@ abstract class BaseAxiXbar(mstParams:Seq[AxiParams], memParams: Seq[PortParams])
       }
     }
     for(midx <- mstParams.indices) {
+      val wreq = io.upstream(midx).aw
+      val decErr = decErrHandlers(midx)
+      val blockedHit = slvParams.indices.map(sidx =>
+        slvMatchersSeq(sidx)(wreq.bits.addr) && !effectiveConnMat(midx)(sidx).B
+      ).reduce(_ || _)
+      val normalHasPendingAW = wSlvOrderVec(midx).io.deq.valid
       wSlvOrderVec(midx).io.enq.bits  := addrMatchSlvs(io.upstream(midx).aw.bits.addr)
       wSlvOrderVec(midx).io.enq.valid := io.upstream(midx).aw.valid && Cat(awDnStrmRdyMat(midx)).orR
       wSlvOrderVec(midx).io.deq.ready := io.upstream(midx).w.fire && io.upstream(midx).w.bits._last
-      io.upstream(midx).aw.ready := io.upstream(midx).aw.valid && Cat(awDnStrmRdyMat(midx)).orR && wSlvOrderVec(midx).io.enq.ready
-      io.upstream(midx).w.ready := io.upstream(midx).w.valid && Cat(wDnStrmRdyMat(midx)).orR
+      decErr.io.aw.valid := wreq.valid && blockedHit
+      decErr.io.aw.bits  := wreq.bits
+      decErr.io.w.valid  := io.upstream(midx).w.valid && !normalHasPendingAW
+      decErr.io.w.bits   := io.upstream(midx).w.bits
+      io.upstream(midx).aw.ready := (io.upstream(midx).aw.valid && Cat(awDnStrmRdyMat(midx)).orR && wSlvOrderVec(midx).io.enq.ready) || 
+                                    (decErr.io.aw.ready && blockedHit && wreq.valid)
+      io.upstream(midx).w.ready := (io.upstream(midx).w.valid && Cat(wDnStrmRdyMat(midx)).orR) || 
+                                    (decErr.io.w.ready && !normalHasPendingAW)
     }
   }
 
@@ -105,17 +124,25 @@ abstract class BaseAxiXbar(mstParams:Seq[AxiParams], memParams: Seq[PortParams])
       for(midx <- mstParams.indices) {
         val rreq = io.upstream(midx).ar
         val ain = arb.io.in(midx)
-        ain.valid := rreq.valid && slvMatchersSeq(sidx)(rreq.bits.addr)
+        ain.valid := rreq.valid && slvMatchersSeq(sidx)(rreq.bits.addr) && effectiveConnMat(midx)(sidx).B
         ain.bits := rreq.bits
         if(mstSize > 1) ain.bits.id := Cat(midx.U(extraIdBits.W), rreq.bits.id.asTypeOf(UInt(mstMaxIdBits.W)))
-        arDnStrmRdyMat(midx)(sidx) := ain.ready && slvMatchersSeq(sidx)(rreq.bits.addr)
+        arDnStrmRdyMat(midx)(sidx) := ain.ready && slvMatchersSeq(sidx)(rreq.bits.addr) && effectiveConnMat(midx)(sidx).B
         when(rreq.valid) {
           assert(PopCount(arDnStrmRdyMat(midx)) <= 1.U, s"AR channel downstream ready matrix error! @ master $midx row $sidx")
         }
       }
     }
     for(midx <- mstParams.indices) {
-      io.upstream(midx).ar.ready := io.upstream(midx).ar.valid && Cat(arDnStrmRdyMat(midx)).orR
+      val rreq = io.upstream(midx).ar
+      val decErrR = decErrRHandlers(midx)
+      val blockedHit = slvParams.indices.map(sidx =>
+        slvMatchersSeq(sidx)(rreq.bits.addr) && !effectiveConnMat(midx)(sidx).B
+      ).reduce(_ || _)
+      decErrR.io.ar.valid := rreq.valid && blockedHit
+      decErrR.io.ar.bits  := rreq.bits
+      io.upstream(midx).ar.ready := (rreq.valid && Cat(arDnStrmRdyMat(midx)).orR) ||
+                                     (decErrR.io.ar.ready && blockedHit && rreq.valid)
     }
   }
 
@@ -124,8 +151,8 @@ abstract class BaseAxiXbar(mstParams:Seq[AxiParams], memParams: Seq[PortParams])
     dontTouch(bUpStrmRdyMat)
     bUpStrmRdyMat.suggestName("bUpStrmRdyMat")
     for(midx <- mstParams.indices) {
-      val bQueue = Module(new FastQueue(new BFlit(mstParams(midx)), size = 2))
-      val arb    = Module(new ResetRRArbiter(new BFlit(mstParams(midx)), slvParams.length))
+      val bQueue = Module(new Queue(new BFlit(mstParams(midx)), entries = 2))
+      val arb = Module(new ResetRRArbiter(new BFlit(mstParams(midx)), slvParams.length + 1))
       bQueue.suggestName(s"b_q_$midx")
       arb.suggestName(s"b_arb_$midx")
       io.upstream(midx).b <> bQueue.io.deq
@@ -143,10 +170,12 @@ abstract class BaseAxiXbar(mstParams:Seq[AxiParams], memParams: Seq[PortParams])
           assert(PopCount(bUpStrmRdyMat(sidx)) <= 1.U, s"B channel upstream ready matrix error! @ slave $sidx row $midx")
         }
       }
+      arb.io.in(slvSize) <> decErrHandlers(midx).io.b
     }
     for(sidx <- slvParams.indices) {
       io.downstream(sidx).b.ready := io.downstream(sidx).b.valid && Cat(bUpStrmRdyMat(sidx)).orR
     }
+    
   }
 
   private def readRespConn(): Unit = {
@@ -154,8 +183,8 @@ abstract class BaseAxiXbar(mstParams:Seq[AxiParams], memParams: Seq[PortParams])
     dontTouch(rUpStrmRdyMat)
     rUpStrmRdyMat.suggestName("rUpStrmRdyMat")
     for(midx <- mstParams.indices) {
-      val rQueue = Module(new FastQueue(new RFlit(mstParams(midx)), size = 2))
-      val arb    = Module(new ResetRRArbiter(new RFlit(mstParams(midx)), slvParams.length))
+      val rQueue = Module(new Queue(new RFlit(mstParams(midx)), entries = 2))
+      val arb = Module(new ResetRRArbiter(new RFlit(mstParams(midx)), slvParams.length + 1))
       rQueue.suggestName(s"r_queue_$midx")
       arb.suggestName(s"r_arb_$midx")
       io.upstream(midx).r <> rQueue.io.deq
@@ -174,6 +203,7 @@ abstract class BaseAxiXbar(mstParams:Seq[AxiParams], memParams: Seq[PortParams])
           assert(PopCount(rUpStrmRdyMat(sidx)) <= 1.U, s"R channel upstream ready matrix error! @ slave $sidx row $midx")
         }
       }
+      arb.io.in(slvSize) <> decErrRHandlers(midx).io.r
     }
     for(sidx <- slvParams.indices) {
       io.downstream(sidx).r.ready := io.downstream(sidx).r.valid && Cat(rUpStrmRdyMat(sidx)).orR

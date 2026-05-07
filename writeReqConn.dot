@@ -1,0 +1,242 @@
+// writeReqConn() 完整连接图 —— 2 Master × 2 Slave
+// 查看方式: VSCode 安装 "Graphviz Preview" 插件，右键 → Preview Graph
+//
+// 颜色说明:
+//   blue      AW 数据路径
+//   darkgreen W  数据路径
+//   red       ready 反压信号
+//   orange    wSlvOrderVec enq 路径
+//   purple    deq.ready 反馈
+//   brown     recordQueue deq 控制
+//   gray/dot  矩阵驱动信号
+
+digraph writeReqConn {
+  rankdir  = LR
+  compound = true
+  splines  = ortho
+  nodesep  = 0.6
+  ranksep  = 1.2
+  node [fontsize=9, fontname="Courier New", margin="0.1,0.05"]
+  edge [fontsize=7, fontname="Courier New"]
+
+  // ══════════════════════════════
+  //  上游 io.upstream
+  // ══════════════════════════════
+  subgraph cluster_upstream {
+    label     = "io.upstream  (Masters)"
+    style     = filled
+    fillcolor = "#FFFDE7"
+    color     = "#F57F17"
+
+    subgraph cluster_mst0 {
+      label     = "Master 0  (midx=0)"
+      fillcolor = "#FFF9C4"
+      style     = filled
+
+      mst0_aw [label="upstream(0).aw\l─────────────\lvalid  : Output\lbits.addr : Output\lbits.id   : Output\lready  : Input\l", shape=record]
+      mst0_w  [label="upstream(0).w\l─────────────\lvalid  : Output\lbits     : Output\lbits._last: Output\lready  : Input\l",  shape=record]
+    }
+
+    subgraph cluster_mst1 {
+      label     = "Master 1  (midx=1)"
+      fillcolor = "#FFF9C4"
+      style     = filled
+
+      mst1_aw [label="upstream(1).aw\l─────────────\lvalid  : Output\lbits.addr : Output\lbits.id   : Output\lready  : Input\l", shape=record]
+      mst1_w  [label="upstream(1).w\l─────────────\lvalid  : Output\lbits     : Output\lbits._last: Output\lready  : Input\l",  shape=record]
+    }
+  }
+
+  // ══════════════════════════════
+  //  wSlvOrderVec  (per master)
+  // ══════════════════════════════
+  subgraph cluster_wSO {
+    label     = "wSlvOrderVec  (per master, Loop2 连接)"
+    style     = filled
+    fillcolor = "#E0F7FA"
+    color     = "#00838F"
+
+    wSO0 [label="wSlvOrderVec(0)\lQueue(slvSize.W=2bit, d=8)\l──────────────────────────\lenq.bits  = addrMatchSlvs(aw.addr)  // OH: 哪个slave\lenq.valid = aw.valid && Cat(awMat[0]).orR\lenq.ready → 反压 ain(0).valid\ldeq.bits  → 参与 wDnStrmRdyMat 条件\ldeq.ready = w.fire && w.bits._last\l", shape=box]
+
+    wSO1 [label="wSlvOrderVec(1)\lQueue(slvSize.W=2bit, d=8)\l──────────────────────────\lenq.bits  = addrMatchSlvs(aw.addr)  // OH: 哪个slave\lenq.valid = aw.valid && Cat(awMat[1]).orR\lenq.ready → 反压 ain(1).valid\ldeq.bits  → 参与 wDnStrmRdyMat 条件\ldeq.ready = w.fire && w.bits._last\l", shape=box]
+  }
+
+  // ══════════════════════════════
+  //  组合矩阵
+  // ══════════════════════════════
+  subgraph cluster_mat {
+    label     = "组合矩阵 Wire  (Loop1 写入 / Loop2 读出)"
+    style     = filled
+    fillcolor = "#F3E5F5"
+    color     = "#7B1FA2"
+
+    awMat [label="awDnStrmRdyMat  Wire[mstSize][slvSize]\l────────────────────────────────────────\l[midx][sidx] = ain(midx).ready\l            && slvMatchersSeq(sidx)(wreq.bits.addr)\l\l读取: Cat(awMat[midx]).orR → aw.ready\l        Cat(awMat[midx]).orR → wSO[midx].enq.valid\l", shape=note, style=filled, fillcolor="#CE93D8"]
+
+    wMat  [label="wDnStrmRdyMat   Wire[mstSize][slvSize]\l────────────────────────────────────────\l[midx][sidx] =\l  wQueue[sidx].io.enq.ready\l  && recordQueue[sidx].io.deq.valid\l  && recordQueue[sidx].io.deq.bits(midx)\l  && wSlvOrderVec(midx).io.deq.valid\l  && wSlvOrderVec(midx).io.deq.bits(sidx)\l\l读取: Cat(wMat[midx]).orR → w.ready\l", shape=note, style=filled, fillcolor="#CE93D8"]
+  }
+
+  // ══════════════════════════════
+  //  sidx = 0  (Slave-0 路径)
+  // ══════════════════════════════
+  subgraph cluster_s0 {
+    label     = "for sidx=0  (Slave-0 路径)"
+    style     = filled
+    fillcolor = "#E3F2FD"
+    color     = "#1565C0"
+
+    arb0  [label="arb[sidx=0]\lResetRRArbiter\l(mstParams.length inputs)\l──────────\lout.ready =\l  awQ0.enq.ready\l  && recQ0.enq.ready\l", shape=ellipse, style=filled, fillcolor="#BBDEFB"]
+
+    awQ0  [label="awQueue[sidx=0]\lQueue(AWFlit, d=2)\l──────────────────\lenq.valid = out.valid\l           && recQ0.enq.ready\lenq.bits  = arb.out.bits\ldeq ↔ downstream(0).aw\l", shape=box, style=filled, fillcolor="#90CAF9"]
+
+    recQ0 [label="recordQueue[sidx=0]\lQueue(mstSize.W=2bit, d=16)\l──────────────────────────\lenq.valid = out.valid && awQ0.enq.ready\lenq.bits  = record\l          = UIntToOH(id[extraBitsRange])\ldeq.bits  → wSelV0 / wMat条件\ldeq.ready = wQ0.enq.fire && last\l", shape=box, style=filled, fillcolor="#90CAF9"]
+
+    wSelV0 [label="wSelV[sidx=0]  WireInit\l─────────────────────────────\lMux1H(recQ0.deq.bits,\l  io.upstream.map(_.w.valid))\l含义: 当前该接收的master的W是否valid\l", shape=parallelogram, style=filled, fillcolor="#B3E5FC"]
+
+    mux0  [label="Mux1H[sidx=0]\l──────────────────────\lsel = recQ0.deq.bits\lin  = upstream.map(_.w.bits)\lout → wQ0.enq.bits\l", shape=diamond, style=filled, fillcolor="#B3E5FC"]
+
+    wQ0   [label="wQueue[sidx=0]\lQueue(WFlit, d=2)\l──────────────────\lenq.valid = recQ0.deq.valid\l           && wSelV0\l           && wMat[OH(recQ0.bits)][0]\lenq.bits  = mux0.out\ldeq ↔ downstream(0).w\l", shape=box, style=filled, fillcolor="#90CAF9"]
+  }
+
+  // ══════════════════════════════
+  //  sidx = 1  (Slave-1 路径)
+  // ══════════════════════════════
+  subgraph cluster_s1 {
+    label     = "for sidx=1  (Slave-1 路径)"
+    style     = filled
+    fillcolor = "#E8F5E9"
+    color     = "#2E7D32"
+
+    arb1  [label="arb[sidx=1]\lResetRRArbiter\l(mstParams.length inputs)\l──────────\lout.ready =\l  awQ1.enq.ready\l  && recQ1.enq.ready\l", shape=ellipse, style=filled, fillcolor="#C8E6C9"]
+
+    awQ1  [label="awQueue[sidx=1]\lQueue(AWFlit, d=2)\l──────────────────\lenq.valid = out.valid\l           && recQ1.enq.ready\lenq.bits  = arb.out.bits\ldeq ↔ downstream(1).aw\l", shape=box, style=filled, fillcolor="#A5D6A7"]
+
+    recQ1 [label="recordQueue[sidx=1]\lQueue(mstSize.W=2bit, d=16)\l──────────────────────────\lenq.valid = out.valid && awQ1.enq.ready\lenq.bits  = record\l          = UIntToOH(id[extraBitsRange])\ldeq.bits  → wSelV1 / wMat条件\ldeq.ready = wQ1.enq.fire && last\l", shape=box, style=filled, fillcolor="#A5D6A7"]
+
+    wSelV1 [label="wSelV[sidx=1]  WireInit\l─────────────────────────────\lMux1H(recQ1.deq.bits,\l  io.upstream.map(_.w.valid))\l", shape=parallelogram, style=filled, fillcolor="#B9F6CA"]
+
+    mux1  [label="Mux1H[sidx=1]\l──────────────────────\lsel = recQ1.deq.bits\lin  = upstream.map(_.w.bits)\lout → wQ1.enq.bits\l", shape=diamond, style=filled, fillcolor="#B9F6CA"]
+
+    wQ1   [label="wQueue[sidx=1]\lQueue(WFlit, d=2)\l──────────────────\lenq.valid = recQ1.deq.valid\l           && wSelV1\l           && wMat[OH(recQ1.bits)][1]\lenq.bits  = mux1.out\ldeq ↔ downstream(1).w\l", shape=box, style=filled, fillcolor="#A5D6A7"]
+  }
+
+  // ══════════════════════════════
+  //  下游 io.downstream
+  // ══════════════════════════════
+  subgraph cluster_downstream {
+    label     = "io.downstream  (Slaves)"
+    style     = filled
+    fillcolor = "#FCE4EC"
+    color     = "#AD1457"
+
+    slv0_aw [label="downstream(0).aw", shape=box, style=filled, fillcolor="#F48FB1"]
+    slv0_w  [label="downstream(0).w",  shape=box, style=filled, fillcolor="#F48FB1"]
+    slv1_aw [label="downstream(1).aw", shape=box, style=filled, fillcolor="#F48FB1"]
+    slv1_w  [label="downstream(1).w",  shape=box, style=filled, fillcolor="#F48FB1"]
+  }
+
+  // ══════════════════════════════
+  //  AW 数据路径  (蓝色实线)
+  // ══════════════════════════════
+
+  // mst0 → arb0
+  mst0_aw -> arb0 [
+    label  = "ain(0).valid =\nvalid && addr_hit_s0\n&& wSO[0].enq.ready\nain(0).bits  =\nCat(0,orig_id)+flit",
+    color  = blue, fontcolor = blue
+  ]
+  // mst0 → arb1
+  mst0_aw -> arb1 [
+    label  = "ain(0).valid =\nvalid && addr_hit_s1\n&& wSO[0].enq.ready\nain(0).bits  =\nCat(0,orig_id)+flit",
+    color  = blue, fontcolor = blue
+  ]
+  // mst1 → arb0
+  mst1_aw -> arb0 [
+    label  = "ain(1).valid =\nvalid && addr_hit_s0\n&& wSO[1].enq.ready\nain(1).bits  =\nCat(1,orig_id)+flit",
+    color  = blue, fontcolor = blue
+  ]
+  // mst1 → arb1
+  mst1_aw -> arb1 [
+    label  = "ain(1).valid =\nvalid && addr_hit_s1\n&& wSO[1].enq.ready\nain(1).bits  =\nCat(1,orig_id)+flit",
+    color  = blue, fontcolor = blue
+  ]
+
+  // arb → awQueue + recordQueue (原子双入队)
+  arb0 -> awQ0  [label="out.bits → enq.bits\n(原子双入队)", color=blue, fontcolor=blue]
+  arb0 -> recQ0 [label="record → enq.bits\n(原子双入队)", color=blue, fontcolor=blue]
+  arb1 -> awQ1  [label="out.bits → enq.bits\n(原子双入队)", color=blue, fontcolor=blue]
+  arb1 -> recQ1 [label="record → enq.bits\n(原子双入队)", color=blue, fontcolor=blue]
+
+  // awQueue → downstream
+  awQ0 -> slv0_aw [label="io.downstream(0).aw\n<> awQueue.io.deq", color=blue, fontcolor=blue]
+  awQ1 -> slv1_aw [label="io.downstream(1).aw\n<> awQueue.io.deq", color=blue, fontcolor=blue]
+
+  // ══════════════════════════════
+  //  W 数据路径  (深绿色)
+  // ══════════════════════════════
+
+  mst0_w -> mux0 [label="w.bits\n(selected when\nrecQ0.bits=01)", color=darkgreen, fontcolor=darkgreen, style=dashed]
+  mst1_w -> mux0 [label="w.bits\n(selected when\nrecQ0.bits=10)", color=darkgreen, fontcolor=darkgreen, style=dashed]
+  mst0_w -> mux1 [label="w.bits\n(selected when\nrecQ1.bits=01)", color=darkgreen, fontcolor=darkgreen, style=dashed]
+  mst1_w -> mux1 [label="w.bits\n(selected when\nrecQ1.bits=10)", color=darkgreen, fontcolor=darkgreen, style=dashed]
+
+  recQ0 -> wSelV0 [label="deq.bits\n(选择哪个master)", color=brown, fontcolor=brown]
+  recQ0 -> mux0   [label="deq.bits (sel)", color=brown, fontcolor=brown]
+  recQ1 -> wSelV1 [label="deq.bits", color=brown, fontcolor=brown]
+  recQ1 -> mux1   [label="deq.bits (sel)", color=brown, fontcolor=brown]
+
+  mux0   -> wQ0 [label="enq.bits", color=darkgreen, fontcolor=darkgreen]
+  mux1   -> wQ1 [label="enq.bits", color=darkgreen, fontcolor=darkgreen]
+  wSelV0 -> wQ0 [label="参与 enq.valid", color=darkgreen, fontcolor=darkgreen]
+  wSelV1 -> wQ1 [label="参与 enq.valid", color=darkgreen, fontcolor=darkgreen]
+
+  wQ0 -> slv0_w [label="io.downstream(0).w\n<> wQueue.io.deq", color=darkgreen, fontcolor=darkgreen]
+  wQ1 -> slv1_w [label="io.downstream(1).w\n<> wQueue.io.deq", color=darkgreen, fontcolor=darkgreen]
+
+  // ══════════════════════════════
+  //  矩阵写入  (灰色点线)
+  // ══════════════════════════════
+
+  arb0 -> awMat [label="ain(0).ready&&hit_s0 → [0][0]\nain(1).ready&&hit_s0 → [1][0]", color=gray, fontcolor=gray, style=dotted]
+  arb1 -> awMat [label="ain(0).ready&&hit_s1 → [0][1]\nain(1).ready&&hit_s1 → [1][1]", color=gray, fontcolor=gray, style=dotted]
+
+  wQ0   -> wMat [label="enq.ready → [midx][0] 条件1", color=gray, fontcolor=gray, style=dotted]
+  recQ0 -> wMat [label="deq.valid/bits → [midx][0] 条件2/3", color=gray, fontcolor=gray, style=dotted]
+  wQ1   -> wMat [label="enq.ready → [midx][1] 条件1", color=gray, fontcolor=gray, style=dotted]
+  recQ1 -> wMat [label="deq.valid/bits → [midx][1] 条件2/3", color=gray, fontcolor=gray, style=dotted]
+  wSO0  -> wMat [label="deq.valid/bits(sidx) → [0][sidx] 条件4/5", color=gray, fontcolor=gray, style=dotted]
+  wSO1  -> wMat [label="deq.valid/bits(sidx) → [1][sidx] 条件4/5", color=gray, fontcolor=gray, style=dotted]
+
+  // ══════════════════════════════
+  //  ready 反压  (红色)
+  // ══════════════════════════════
+
+  awMat -> mst0_aw [label="Cat(awMat[0]).orR\n→ aw.ready (需&&wSO[0].enq.ready)", color=red, fontcolor=red, style=bold]
+  awMat -> mst1_aw [label="Cat(awMat[1]).orR\n→ aw.ready (需&&wSO[1].enq.ready)", color=red, fontcolor=red, style=bold]
+  wMat  -> mst0_w  [label="Cat(wMat[0]).orR → w.ready", color=red, fontcolor=red, style=bold]
+  wMat  -> mst1_w  [label="Cat(wMat[1]).orR → w.ready", color=red, fontcolor=red, style=bold]
+
+  // wSO enq.ready 反压 ain.valid
+  wSO0 -> arb0 [label="enq.ready → 反压 ain(0).valid (L69)", color=red, fontcolor=red, style=dotted]
+  wSO0 -> arb1 [label="enq.ready → 反压 ain(0).valid (L69)", color=red, fontcolor=red, style=dotted]
+  wSO1 -> arb0 [label="enq.ready → 反压 ain(1).valid (L69)", color=red, fontcolor=red, style=dotted]
+  wSO1 -> arb1 [label="enq.ready → 反压 ain(1).valid (L69)", color=red, fontcolor=red, style=dotted]
+
+  // ══════════════════════════════
+  //  wSlvOrderVec enq 路径  (橙色)
+  // ══════════════════════════════
+
+  mst0_aw -> wSO0 [label="enq.bits  = addrMatchSlvs(addr)\nenq.valid = aw.valid && awMat[0].orR", color=orange, fontcolor=orange]
+  mst1_aw -> wSO1 [label="enq.bits  = addrMatchSlvs(addr)\nenq.valid = aw.valid && awMat[1].orR", color=orange, fontcolor=orange]
+
+  awMat -> wSO0 [label="orR → enq.valid", color=orange, fontcolor=orange, style=dashed]
+  awMat -> wSO1 [label="orR → enq.valid", color=orange, fontcolor=orange, style=dashed]
+
+  // ══════════════════════════════
+  //  deq.ready 反馈  (紫色虚线)
+  // ══════════════════════════════
+
+  wQ0 -> recQ0 [label="enq.fire && last\n→ deq.ready (L64)", color=purple, fontcolor=purple, style=dashed]
+  wQ1 -> recQ1 [label="enq.fire && last\n→ deq.ready (L64)", color=purple, fontcolor=purple, style=dashed]
+
+  mst0_w -> wSO0 [label="w.fire && last\n→ deq.ready (L85)", color=purple, fontcolor=purple, style=dashed]
+  mst1_w -> wSO1 [label="w.fire && last\n→ deq.ready (L85)", color=purple, fontcolor=purple, style=dashed]
+}

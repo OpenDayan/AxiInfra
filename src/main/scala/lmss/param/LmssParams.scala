@@ -33,5 +33,6 @@ case class LmssParams(
   slvp:Seq[PortParams] = Seq(),
   mstp:Seq[PortParams] = Seq(),
   memp:Seq[PortParams] = Seq(),
-  internalDataBits:Int = 256
+  internalDataBits:Int = 256,
+  connMatrix: Seq[Seq[Boolean]] = Nil
 )

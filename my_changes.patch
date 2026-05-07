@@ -1,0 +1,584 @@
+diff --git a/src/main/scala/lmss/LaomaSubsys.scala b/src/main/scala/lmss/LaomaSubsys.scala
+index 9e285cc..95e9554 100644
+--- a/src/main/scala/lmss/LaomaSubsys.scala
++++ b/src/main/scala/lmss/LaomaSubsys.scala
+@@ -9,7 +9,7 @@ import org.chipsalliance.cde.config.Parameters
+ import org.chipsalliance.diplomacy.lazymodule.LazyModule
+ import lmss.param.PortParams
+ 
+-class LaomaXbar(mstParams:Seq[AxiParams], slvMatchers:Seq[UInt => Bool], memParams: Seq[PortParams]) extends BaseAxiXbar(mstParams, memParams) {
++class LaomaXbar(mstParams:Seq[AxiParams], slvMatchers:Seq[UInt => Bool], memParams: Seq[PortParams], connMatrix: Seq[Seq[Boolean]] = Nil) extends BaseAxiXbar(mstParams, memParams, connMatrix) {
+   override val slvMatchersSeq = slvMatchers
+   require(slvMatchersSeq.size == memParams.size)
+   initialize()
+@@ -26,23 +26,23 @@ class LaomaSubsys(implicit p:Parameters) extends RawModule with ImplicitClock wi
+   require((lmssP.mstp ++ lmssP.memp).nonEmpty, "master and memory ports should not be empty!")
+ 
+   val slvs = for((sp, i) <- lmssP.slvp.zipWithIndex) yield noPrefix {
+-    val sfx = if(sp.name != "") sp.name else s"$i"
+-    val s_axi = IO(Flipped(new ExtAxiBundle(sp.axip)))
+-    val s_clk = sp.async.map(_ => IO(Input(Clock())))
+-    val s_rst = sp.async.map(_ => IO(Input(AsyncReset())))
+-    val adpt = Module(new AxiInPortAdapter(sp))
+-    adpt.s_clk := s_clk.getOrElse(clock)
++    val sfx = if(sp.name != "") sp.name else s"$i"   // 端口名后缀，有名字用名字否则用序号
++    val s_axi = IO(Flipped(new ExtAxiBundle(sp.axip))) // 外部 AXI 接口 IO，Flipped 表示 master 方向输入
++    val s_clk = sp.async.map(_ => IO(Input(Clock())))  // 异步端口才创建独立时钟 IO，否则 None
++    val s_rst = sp.async.map(_ => IO(Input(AsyncReset()))) // 同上，独立复位 IO
++    val adpt = Module(new AxiInPortAdapter(sp))         // 输入适配器，处理 CDC 和位宽转换
++    adpt.s_clk := s_clk.getOrElse(clock) // 输入侧时钟：有独立时钟用独立的，否则用全局 clock
+     adpt.s_rst := s_rst.getOrElse(reset)
+-    adpt.m_clk := clock
++    adpt.m_clk := clock  // 输出侧固定用全局时钟，xbar 统一时钟域
+     adpt.m_rst := reset
+-    adpt.s_axi <> s_axi
+-    s_axi.suggestName(s"s_axi_$sfx")
+-    s_clk.foreach(_.suggestName(s"s_aclk_$sfx"))
++    adpt.s_axi <> s_axi  // 外部 IO 连到适配器输入
++    s_axi.suggestName(s"s_axi_$sfx")               // 给 Verilog 端口命名，如 s_axi_pc_0
++    s_clk.foreach(_.suggestName(s"s_aclk_$sfx"))   // Option 有值才执行命名
+     s_rst.foreach(_.suggestName(s"s_arst_$sfx"))
+-    (adpt.m_axi, s_axi, s_clk, s_rst)
++    (adpt.m_axi, s_axi, s_clk, s_rst)  // 返回元组，_._1 取 m_axi 传给 xbar 上游
+   }
+ 
+-  private val xbar = Module(new LaomaXbar(slvs.map(_._1.params), (lmssP.mstp ++ lmssP.memp).map(_.addr.test), (lmssP.mstp ++ lmssP.memp)))
++  private val xbar = Module(new LaomaXbar(slvs.map(_._1.params), (lmssP.mstp ++ lmssP.memp).map(_.addr.test), (lmssP.mstp ++ lmssP.memp), lmssP.connMatrix))
+   xbar.io.upstream.zip(slvs.map(_._1)).foreach({ case(a, b) => a <> b })
+ 
+   private val mstPs = xbar.io.downstream.take(lmssP.mstp.size)
+diff --git a/src/main/scala/lmss/axi/BaseAxiXbar.scala b/src/main/scala/lmss/axi/BaseAxiXbar.scala
+index 0ffe18b..f60bc21 100644
+--- a/src/main/scala/lmss/axi/BaseAxiXbar.scala
++++ b/src/main/scala/lmss/axi/BaseAxiXbar.scala
+@@ -5,7 +5,7 @@ import chisel3.util._
+ import xs.utils.ResetRRArbiter
+ import lmss.param.{LmssParamsKey, PortParams}
+ 
+-abstract class BaseAxiXbar(mstParams:Seq[AxiParams], memParams: Seq[PortParams]) extends Module {
++abstract class BaseAxiXbar(mstParams:Seq[AxiParams], memParams: Seq[PortParams], connMatrix: Seq[Seq[Boolean]] = Nil) extends Module {
+   def slvMatchersSeq: Seq[UInt => Bool]
+   def addrMatchSlvs(addr: UInt): UInt = {
+     val hits: Vec[Bool] = VecInit(memParams.map {port =>
+@@ -22,7 +22,14 @@ abstract class BaseAxiXbar(mstParams:Seq[AxiParams], memParams: Seq[PortParams])
+   private lazy val extraBitsRange = (slvIdBits - 1, mstMaxIdBits)
+   private lazy val mstSize = mstParams.length
+   private lazy val slvSize = slvParams.length
+-
++  private lazy val effectiveConnMat = if(connMatrix.isEmpty) Seq.fill(mstSize)(Seq.fill(slvSize)(true)) 
++                                      else {
++                                        require(connMatrix.length == mstSize, s"connMatrix rows ${connMatrix.length} != mstSize $mstSize")
++                                        require(connMatrix.forall(_.length == slvSize), s"connMatrix cols must all equal slvSize $slvSize")
++                                        connMatrix
++                                      }
++  private lazy val decErrHandlers = mstParams.map(params => Module(new DecErrHandler(params)))
++  private lazy val decErrRHandlers = mstParams.map(params => Module(new DecErrRHandler(params)))
+   lazy val io = IO(new Bundle {
+     val upstream = MixedVec(mstParams.map(params => Flipped(new AxiBundle(params))))
+     val downstream = MixedVec(slvParams.map(params => new AxiBundle(params)))
+@@ -66,10 +73,10 @@ abstract class BaseAxiXbar(mstParams:Seq[AxiParams], memParams: Seq[PortParams])
+       for(midx <- mstParams.indices) {
+         val wreq = io.upstream(midx).aw
+         val ain = arb.io.in(midx)
+-        ain.valid := wreq.valid && slvMatchersSeq(sidx)(wreq.bits.addr) && wSlvOrderVec(midx).io.enq.ready
++        ain.valid := wreq.valid && slvMatchersSeq(sidx)(wreq.bits.addr) && wSlvOrderVec(midx).io.enq.ready && effectiveConnMat(midx)(sidx).B
+         ain.bits := wreq.bits
+         if(mstSize > 1) ain.bits.id := Cat(midx.U(extraIdBits.W), wreq.bits.id.asTypeOf(UInt(mstMaxIdBits.W)))
+-        awDnStrmRdyMat(midx)(sidx) := ain.ready && slvMatchersSeq(sidx)(wreq.bits.addr)
++        awDnStrmRdyMat(midx)(sidx) := ain.ready && slvMatchersSeq(sidx)(wreq.bits.addr) && effectiveConnMat(midx)(sidx).B
+         wDnStrmRdyMat(midx)(sidx) := wQueue.io.enq.ready && recordQueue.io.deq.valid && recordQueue.io.deq.bits(midx) && wSlvOrderVec(midx).io.deq.valid && wSlvOrderVec(midx).io.deq.bits(sidx)
+         when(wreq.valid) {
+           assert(PopCount(awDnStrmRdyMat(midx)) <= 1.U, s"AW channel downstream ready mat matrix! @ master $midx row $sidx")
+@@ -80,11 +87,23 @@ abstract class BaseAxiXbar(mstParams:Seq[AxiParams], memParams: Seq[PortParams])
+       }
+     }
+     for(midx <- mstParams.indices) {
++      val wreq = io.upstream(midx).aw
++      val decErr = decErrHandlers(midx)
++      val blockedHit = slvParams.indices.map(sidx =>
++        slvMatchersSeq(sidx)(wreq.bits.addr) && !effectiveConnMat(midx)(sidx).B
++      ).reduce(_ || _)
++      val normalHasPendingAW = wSlvOrderVec(midx).io.deq.valid
+       wSlvOrderVec(midx).io.enq.bits  := addrMatchSlvs(io.upstream(midx).aw.bits.addr)
+       wSlvOrderVec(midx).io.enq.valid := io.upstream(midx).aw.valid && Cat(awDnStrmRdyMat(midx)).orR
+       wSlvOrderVec(midx).io.deq.ready := io.upstream(midx).w.fire && io.upstream(midx).w.bits._last
+-      io.upstream(midx).aw.ready := io.upstream(midx).aw.valid && Cat(awDnStrmRdyMat(midx)).orR && wSlvOrderVec(midx).io.enq.ready
+-      io.upstream(midx).w.ready := io.upstream(midx).w.valid && Cat(wDnStrmRdyMat(midx)).orR
++      decErr.io.aw.valid := wreq.valid && blockedHit
++      decErr.io.aw.bits  := wreq.bits
++      decErr.io.w.valid  := io.upstream(midx).w.valid && !normalHasPendingAW
++      decErr.io.w.bits   := io.upstream(midx).w.bits
++      io.upstream(midx).aw.ready := (io.upstream(midx).aw.valid && Cat(awDnStrmRdyMat(midx)).orR && wSlvOrderVec(midx).io.enq.ready) || 
++                                    (decErr.io.aw.ready && blockedHit && wreq.valid)
++      io.upstream(midx).w.ready := (io.upstream(midx).w.valid && Cat(wDnStrmRdyMat(midx)).orR) || 
++                                    (decErr.io.w.ready && !normalHasPendingAW)
+     }
+   }
+ 
+@@ -103,17 +122,25 @@ abstract class BaseAxiXbar(mstParams:Seq[AxiParams], memParams: Seq[PortParams])
+       for(midx <- mstParams.indices) {
+         val rreq = io.upstream(midx).ar
+         val ain = arb.io.in(midx)
+-        ain.valid := rreq.valid && slvMatchersSeq(sidx)(rreq.bits.addr)
++        ain.valid := rreq.valid && slvMatchersSeq(sidx)(rreq.bits.addr) && effectiveConnMat(midx)(sidx).B
+         ain.bits := rreq.bits
+         if(mstSize > 1) ain.bits.id := Cat(midx.U(extraIdBits.W), rreq.bits.id.asTypeOf(UInt(mstMaxIdBits.W)))
+-        arDnStrmRdyMat(midx)(sidx) := ain.ready && slvMatchersSeq(sidx)(rreq.bits.addr)
++        arDnStrmRdyMat(midx)(sidx) := ain.ready && slvMatchersSeq(sidx)(rreq.bits.addr) && effectiveConnMat(midx)(sidx).B
+         when(rreq.valid) {
+           assert(PopCount(arDnStrmRdyMat(midx)) <= 1.U, s"AR channel downstream ready matrix error! @ master $midx row $sidx")
+         }
+       }
+     }
+     for(midx <- mstParams.indices) {
+-      io.upstream(midx).ar.ready := io.upstream(midx).ar.valid && Cat(arDnStrmRdyMat(midx)).orR
++      val rreq = io.upstream(midx).ar
++      val decErrR = decErrRHandlers(midx)
++      val blockedHit = slvParams.indices.map(sidx =>
++        slvMatchersSeq(sidx)(rreq.bits.addr) && !effectiveConnMat(midx)(sidx).B
++      ).reduce(_ || _)
++      decErrR.io.ar.valid := rreq.valid && blockedHit
++      decErrR.io.ar.bits  := rreq.bits
++      io.upstream(midx).ar.ready := (rreq.valid && Cat(arDnStrmRdyMat(midx)).orR) ||
++                                     (decErrR.io.ar.ready && blockedHit && rreq.valid)
+     }
+   }
+ 
+@@ -123,7 +150,7 @@ abstract class BaseAxiXbar(mstParams:Seq[AxiParams], memParams: Seq[PortParams])
+     bUpStrmRdyMat.suggestName("bUpStrmRdyMat")
+     for(midx <- mstParams.indices) {
+       val bQueue = Module(new Queue(new BFlit(mstParams(midx)), entries = 2))
+-      val arb = Module(new ResetRRArbiter(new BFlit(mstParams(midx)), slvParams.length))
++      val arb = Module(new ResetRRArbiter(new BFlit(mstParams(midx)), slvParams.length + 1))
+       bQueue.suggestName(s"b_q_$midx")
+       arb.suggestName(s"b_arb_$midx")
+       io.upstream(midx).b <> bQueue.io.deq
+@@ -141,10 +168,12 @@ abstract class BaseAxiXbar(mstParams:Seq[AxiParams], memParams: Seq[PortParams])
+           assert(PopCount(bUpStrmRdyMat(sidx)) <= 1.U, s"B channel upstream ready matrix error! @ slave $sidx row $midx")
+         }
+       }
++      arb.io.in(slvSize) <> decErrHandlers(midx).io.b
+     }
+     for(sidx <- slvParams.indices) {
+       io.downstream(sidx).b.ready := io.downstream(sidx).b.valid && Cat(bUpStrmRdyMat(sidx)).orR
+     }
++    
+   }
+ 
+   private def readRespConn(): Unit = {
+@@ -153,7 +182,7 @@ abstract class BaseAxiXbar(mstParams:Seq[AxiParams], memParams: Seq[PortParams])
+     rUpStrmRdyMat.suggestName("rUpStrmRdyMat")
+     for(midx <- mstParams.indices) {
+       val rQueue = Module(new Queue(new RFlit(mstParams(midx)), entries = 2))
+-      val arb = Module(new ResetRRArbiter(new RFlit(mstParams(midx)), slvParams.length))
++      val arb = Module(new ResetRRArbiter(new RFlit(mstParams(midx)), slvParams.length + 1))
+       rQueue.suggestName(s"r_queue_$midx")
+       arb.suggestName(s"r_arb_$midx")
+       io.upstream(midx).r <> rQueue.io.deq
+@@ -172,6 +201,7 @@ abstract class BaseAxiXbar(mstParams:Seq[AxiParams], memParams: Seq[PortParams])
+           assert(PopCount(rUpStrmRdyMat(sidx)) <= 1.U, s"R channel upstream ready matrix error! @ slave $sidx row $midx")
+         }
+       }
++      arb.io.in(slvSize) <> decErrRHandlers(midx).io.r
+     }
+     for(sidx <- slvParams.indices) {
+       io.downstream(sidx).r.ready := io.downstream(sidx).r.valid && Cat(rUpStrmRdyMat(sidx)).orR
+diff --git a/src/main/scala/lmss/axi/DecErrHandler.scala b/src/main/scala/lmss/axi/DecErrHandler.scala
+new file mode 100644
+index 0000000..bfb23b4
+--- /dev/null
++++ b/src/main/scala/lmss/axi/DecErrHandler.scala
+@@ -0,0 +1,43 @@
++package lmss.axi
++
++import chisel3._
++import chisel3.util._
++
++class DecErrHandler(params: AxiParams) extends Module {
++  val io = IO(new Bundle {
++    val aw = Flipped(Decoupled(new AWFlit(params)))
++    val w  = Flipped(Decoupled(new WFlit(params)))
++    val b  = Decoupled(new BFlit(params))
++  })
++  val sIdle :: sDrain :: sResp :: Nil = Enum(3)
++  val state = RegInit(sIdle)
++  val savedId = Reg(UInt(params.idBits.W))
++  io.aw.ready := false.B
++  io.w.ready := false.B
++  io.b.valid := false.B
++  io.b.bits.id := savedId
++  io.b.bits.resp := 3.U
++  io.b.bits.user := 0.U
++  switch(state){
++    is(sIdle){
++        io.aw.ready := true.B
++        when(io.aw.fire){
++            savedId := io.aw.bits.id
++            state := sDrain 
++        }  
++    }
++    is(sDrain) {
++        io.w.ready := true.B
++        when(io.w.fire && io.w.bits._last) {
++            state := sResp
++        }
++    }
++    is(sResp) {
++        io.b.valid := true.B
++        when(io.b.fire) {
++            state := sIdle
++        }
++    }
++  }
++}
++
+diff --git a/src/main/scala/lmss/axi/DecErrRHandler.scala b/src/main/scala/lmss/axi/DecErrRHandler.scala
+new file mode 100644
+index 0000000..934ce6f
+--- /dev/null
++++ b/src/main/scala/lmss/axi/DecErrRHandler.scala
+@@ -0,0 +1,44 @@
++package lmss.axi
++
++import chisel3._
++import chisel3.util._
++
++class DecErrRHandler(params: AxiParams) extends Module {
++  val io = IO(new Bundle {
++    val ar = Flipped(Decoupled(new ARFlit(params)))
++    val r  = Decoupled(new RFlit(params))
++  })
++  val sIdle :: sResp :: Nil = Enum(2)
++  val state     = RegInit(sIdle)
++  val savedId   = Reg(UInt(params.idBits.W))
++  val remaining = Reg(UInt(params.lenBits.W))
++
++  io.ar.ready    := false.B
++  io.r.valid     := false.B
++  io.r.bits.id   := savedId
++  io.r.bits.data := 0.U
++  io.r.bits.resp := 3.U
++  io.r.bits.last := (remaining === 0.U).asUInt
++  io.r.bits.user := 0.U
++
++  switch(state) {
++    is(sIdle) {
++      io.ar.ready := true.B
++      when(io.ar.fire) {
++        savedId   := io.ar.bits.id
++        remaining := io.ar.bits.len
++        state     := sResp
++      }
++    }
++    is(sResp) {
++      io.r.valid := true.B
++      when(io.r.fire) {
++        when(remaining === 0.U) {
++          state := sIdle
++        }.otherwise {
++          remaining := remaining - 1.U
++        }
++      }
++    }
++  }
++}
+\ No newline at end of file
+diff --git a/src/main/scala/lmss/axi/package.scala b/src/main/scala/lmss/axi/package.scala
+index 2b1ff3b..e65ed08 100644
+--- a/src/main/scala/lmss/axi/package.scala
++++ b/src/main/scala/lmss/axi/package.scala
+@@ -6,19 +6,20 @@ import freechips.rocketchip.util.{AsyncBundle, AsyncQueueParams}
+ 
+ package object axi {
+   case class AxiParams(
+-    addrBits: Int = 48,
+-    idBits: Int = 12,
+-    userBits: Int = 0,
+-    dataBits: Int = 256,
+-    attr: String = "",
+-    lenBits: Int = 8,
+-    sizeBits: Int = 3,
+-    burstBits: Int = 2,
+-    cacheBits: Int = 4,
+-    lockBits: Int = 1,
+-    qosBits: Int = 4,
+-    regionBits: Int = 4,
+-    lastBits:Int = 1
++    addrBits: Int = 48,   // 地址总线宽度，对应 AWADDR(AW通道) / ARADDR(AR通道)
++    idBits: Int = 12,     // 事务ID宽度，对应 AWID/ARID(AW/AR通道发出) / BID(B通道返回) / RID(R通道返回)；Xbar中高位存master编号
++    userBits: Int = 0,    // 用户自定义扩展信号宽度，默认0表示不用；五个通道均有对应USER信号，Xbar透传
++    dataBits: Int = 256,  // 数据总线宽度，对应 WDATA(W通道) / RDATA(R通道)
++    attr: String = "",    // 非AXI协议字段，Chisel代码给这组参数贴的标签，用于调试和RTL命名
++    lenBits: Int = 8,     // burst长度字段宽度，对应 AWLEN/ARLEN(AW/AR通道)；实际传输拍数 = 值+1，8位最多256拍
++    sizeBits: Int = 3,    // 每拍有效字节数编码宽度，对应 AWSIZE/ARSIZE(AW/AR通道)；实际字节数 = 2^值（0→1B, 5→32B）
++    burstBits: Int = 2,   // burst类型字段宽度，对应 AWBURST/ARBURST(AW/AR通道)；00=FIXED 01=INCR 10=WRAP，Xbar透传
++    cacheBits: Int = 4,   // 缓存属性字段宽度，对应 AWCACHE/ARCACHE(AW/AR通道)；描述事务是否可缓存/缓冲，Xbar透传
++    lockBits: Int = 1,    // 原子操作标志宽度，对应 AWLOCK/ARLOCK(AW/AR通道)；1=独占访问（用于mutex/LR-SC），Xbar透传
++    qosBits: Int = 4,     // 服务质量优先级宽度，对应 AWQOS/ARQOS(AW/AR通道)；0-15值越大优先级越高，Xbar透传
++    regionBits: Int = 4,  // 地址区域标识宽度，对应 AWREGION/ARREGION(AW/AR通道)；同一地址空间划分最多16个逻辑区域，Xbar透传
++    lastBits: Int = 1,    // burst结束标志宽度，对应 WLAST(W通道) / RLAST(R通道)；为1表示当前拍是burst最后一拍；0=AXI-Lite无此信号
++    atomicBits: Int = 6   // AXI5新增：原子操作类型字段宽度，对应 AWATOP(AW通道)；6位编码原子操作类型，Xbar透传
+   )
+ 
+   def AxiSlvParamsCalc(in: Seq[AxiParams]): AxiParams = {
+@@ -34,6 +35,7 @@ package object axi {
+       lockBits = in.map(_.lockBits).max,
+       qosBits = in.map(_.qosBits).max,
+       regionBits = in.map(_.regionBits).max,
++      atomicBits = in.map(_.atomicBits).max,
+     )
+   }
+ 
+@@ -66,7 +68,9 @@ package object axi {
+     val user = UInt(params.userBits.W)
+   }
+ 
+-  class AWFlit(params: AxiParams) extends AXFlit(params)
++  class AWFlit(params: AxiParams) extends AXFlit(params) {
++    val atop = UInt(params.atomicBits.W)
++  }
+ 
+   class ARFlit(params: AxiParams) extends AXFlit(params)
+ 
+diff --git a/src/main/scala/lmss/param/LmssParams.scala b/src/main/scala/lmss/param/LmssParams.scala
+index 1da91f2..f1d9d86 100644
+--- a/src/main/scala/lmss/param/LmssParams.scala
++++ b/src/main/scala/lmss/param/LmssParams.scala
+@@ -33,5 +33,6 @@ case class LmssParams(
+   slvp:Seq[PortParams] = Seq(),
+   mstp:Seq[PortParams] = Seq(),
+   memp:Seq[PortParams] = Seq(),
+-  internalDataBits:Int = 256
++  internalDataBits:Int = 256,
++  connMatrix: Seq[Seq[Boolean]] = Nil
+ )
+\ No newline at end of file
+diff --git a/src/test/scala/lmss/DecErrHandlerSpec.scala b/src/test/scala/lmss/DecErrHandlerSpec.scala
+new file mode 100644
+index 0000000..e7aec78
+--- /dev/null
++++ b/src/test/scala/lmss/DecErrHandlerSpec.scala
+@@ -0,0 +1,223 @@
++package lmss
++
++import chisel3._
++import chiseltest._
++import chiseltest.simulator.{WriteFstAnnotation, VerilatorBackendAnnotation}
++import org.scalatest.flatspec.AnyFlatSpec
++import lmss.axi._
++import lmss.param._
++
++class DecErrHandlerSpec extends AnyFlatSpec with ChiselScalatestTester {
++  val mstParams = Seq(AxiParams(), AxiParams(), AxiParams())
++  val memParams = Seq(
++    PortParams(addr = AddressParams(base = 0x0000L, size = 0x1000L)),
++    PortParams(addr = AddressParams(base = 0x1000L, size = 0x1000L)),
++    PortParams(addr = AddressParams(base = 0x2000L, size = 0x1000L))
++  )
++  val slvMatchers: Seq[UInt => Bool] = memParams.map(_.addr.test)
++  val connMatrix = Seq(
++    Seq(true,  true,  false),  // master0: slave0✓ slave1✓ slave2✗
++    Seq(true,  false, true),   // master1: slave0✓ slave1✗ slave2✓
++    Seq(false, true,  true)    // master2: slave0✗ slave1✓ slave2✓
++  )
++
++  "DecErrHandler" should "assert aw.ready=true for blocked path (soft failure)" in {
++    test(new LaomaXbar(mstParams, slvMatchers, memParams, connMatrix))
++      .withAnnotations(Seq(WriteFstAnnotation, VerilatorBackendAnnotation)) { dut =>
++      // master0 → slave2（被 connMatrix 拦截），aw.ready 应该为 true（软失败）
++      dut.io.upstream(0).aw.valid.poke(true.B)
++      dut.io.upstream(0).aw.bits.addr.poke(0x2000L.U)
++      dut.io.upstream(0).aw.bits.id.poke(5.U)
++      dut.io.upstream(0).aw.ready.expect(true.B)
++    }
++  }
++
++  it should "return DECERR on B channel for blocked master0 accessing slave2" in {
++    test(new LaomaXbar(mstParams, slvMatchers, memParams, connMatrix))
++      .withAnnotations(Seq(WriteFstAnnotation, VerilatorBackendAnnotation)) { dut =>
++
++      // Cycle 0: 发被拦截的 AW
++      dut.io.upstream(0).aw.valid.poke(true.B)
++      dut.io.upstream(0).aw.bits.addr.poke(0x2000L.U)
++      dut.io.upstream(0).aw.bits.id.poke(5.U)
++      dut.io.upstream(0).b.ready.poke(true.B)
++      dut.io.upstream(0).aw.ready.expect(true.B)
++
++      dut.clock.step()  // AW fire → sIdle→sDrain
++
++      // Cycle 1: 发 W（单拍，last=1）
++      dut.io.upstream(0).aw.valid.poke(false.B)
++      dut.io.upstream(0).w.valid.poke(true.B)
++      dut.io.upstream(0).w.bits.last.poke(1.U)
++      dut.io.upstream(0).w.ready.expect(true.B)
++
++      dut.clock.step()  // W fire → sDrain→sResp，B 进入 bQueue
++
++      dut.io.upstream(0).w.valid.poke(false.B)
++
++      dut.clock.step()  // 等 bQueue 输出
++
++      // 检查 B 通道收到 DECERR
++      dut.io.upstream(0).b.valid.expect(true.B)
++      dut.io.upstream(0).b.bits.resp.expect(3.U)
++      dut.io.upstream(0).b.bits.id.expect(5.U)
++    }
++  }
++
++  it should "return DECERR for blocked master1 accessing slave1" in {
++    test(new LaomaXbar(mstParams, slvMatchers, memParams, connMatrix))
++      .withAnnotations(Seq(WriteFstAnnotation, VerilatorBackendAnnotation)) { dut =>
++
++      dut.io.upstream(1).aw.valid.poke(true.B)
++      dut.io.upstream(1).aw.bits.addr.poke(0x1000L.U)
++      dut.io.upstream(1).aw.bits.id.poke(7.U)
++      dut.io.upstream(1).b.ready.poke(true.B)
++      dut.io.upstream(1).aw.ready.expect(true.B)
++
++      dut.clock.step()
++
++      dut.io.upstream(1).aw.valid.poke(false.B)
++      dut.io.upstream(1).w.valid.poke(true.B)
++      dut.io.upstream(1).w.bits.last.poke(1.U)
++      dut.io.upstream(1).w.ready.expect(true.B)
++
++      dut.clock.step()
++
++      dut.io.upstream(1).w.valid.poke(false.B)
++
++      dut.clock.step()
++
++      dut.io.upstream(1).b.valid.expect(true.B)
++      dut.io.upstream(1).b.bits.resp.expect(3.U)
++      dut.io.upstream(1).b.bits.id.expect(7.U)
++    }
++  }
++
++  it should "allow normal write to proceed while blocked write gets DECERR" in {
++    test(new LaomaXbar(mstParams, slvMatchers, memParams, connMatrix))
++      .withAnnotations(Seq(WriteFstAnnotation, VerilatorBackendAnnotation)) { dut =>
++
++      // master0 发送被拦截的 AW → slave2
++      dut.io.upstream(0).aw.valid.poke(true.B)
++      dut.io.upstream(0).aw.bits.addr.poke(0x2000L.U)
++      dut.io.upstream(0).aw.bits.id.poke(3.U)
++      dut.io.upstream(0).b.ready.poke(true.B)
++      // aw.ready 应该为 true（DecErrHandler 接受）
++      dut.io.upstream(0).aw.ready.expect(true.B)
++      // master1 同时发送允许的 AW → slave2（connMatrix(1)(2)=true）
++      dut.io.upstream(1).aw.valid.poke(true.B)
++      dut.io.upstream(1).aw.bits.addr.poke(0x2000L.U)
++      // master1 → slave2 是允许的，aw.ready 取决于仲裁器
++      dut.io.upstream(1).aw.ready.expect(true.B)
++    }
++  }
++
++  // ── 读通道测试 ──────────────────────────────────────────────────────────
++
++  it should "assert ar.ready=true for blocked read path (soft failure)" in {
++    test(new LaomaXbar(mstParams, slvMatchers, memParams, connMatrix))
++      .withAnnotations(Seq(WriteFstAnnotation, VerilatorBackendAnnotation)) { dut =>
++      // master0 → slave2 被拦截，ar.ready 应为 true（软失败）
++      dut.io.upstream(0).ar.valid.poke(true.B)
++      dut.io.upstream(0).ar.bits.addr.poke(0x2000L.U)
++      dut.io.upstream(0).ar.bits.id.poke(5.U)
++      dut.io.upstream(0).ar.bits.len.poke(0.U)
++      dut.io.upstream(0).ar.ready.expect(true.B)
++    }
++  }
++
++  it should "return DECERR on R channel for blocked read (single beat)" in {
++    test(new LaomaXbar(mstParams, slvMatchers, memParams, connMatrix))
++      .withAnnotations(Seq(WriteFstAnnotation, VerilatorBackendAnnotation)) { dut =>
++
++      // Cycle 0: 发被拦截的 AR（len=0，单拍）
++      dut.io.upstream(0).ar.valid.poke(true.B)
++      dut.io.upstream(0).ar.bits.addr.poke(0x2000L.U)
++      dut.io.upstream(0).ar.bits.id.poke(5.U)
++      dut.io.upstream(0).ar.bits.len.poke(0.U)
++      dut.io.upstream(0).r.ready.poke(true.B)
++      dut.io.upstream(0).ar.ready.expect(true.B)
++
++      dut.clock.step()  // AR fire → sIdle→sResp
++
++      dut.io.upstream(0).ar.valid.poke(false.B)
++
++      dut.clock.step()  // 等 R 输出
++
++      // 检查 R 通道收到 DECERR
++      dut.io.upstream(0).r.valid.expect(true.B)
++      dut.io.upstream(0).r.bits.resp.expect(3.U)
++      dut.io.upstream(0).r.bits.id.expect(5.U)
++      dut.io.upstream(0).r.bits.last.expect(1.U)
++    }
++  }
++
++  it should "return DECERR on R channel for blocked read (burst of 4 beats)" in {
++    test(new LaomaXbar(mstParams, slvMatchers, memParams, connMatrix))
++      .withAnnotations(Seq(WriteFstAnnotation, VerilatorBackendAnnotation)) { dut =>
++
++      // 发被拦截的 AR（len=3，4拍 burst）
++      dut.io.upstream(0).ar.valid.poke(true.B)
++      dut.io.upstream(0).ar.bits.addr.poke(0x2000L.U)
++      dut.io.upstream(0).ar.bits.id.poke(9.U)
++      dut.io.upstream(0).ar.bits.len.poke(3.U)
++      dut.io.upstream(0).r.ready.poke(true.B)
++      dut.io.upstream(0).ar.ready.expect(true.B)
++
++      dut.clock.step()
++      dut.io.upstream(0).ar.valid.poke(false.B)
++
++      // 接收4拍R，只有最后一拍 last=1
++      for(beat <- 0 until 4) {
++        dut.clock.step()
++        dut.io.upstream(0).r.valid.expect(true.B)
++        dut.io.upstream(0).r.bits.resp.expect(3.U)
++        dut.io.upstream(0).r.bits.id.expect(9.U)
++        if(beat == 3)
++          dut.io.upstream(0).r.bits.last.expect(1.U)
++        else
++          dut.io.upstream(0).r.bits.last.expect(0.U)
++      }
++    }
++  }
++
++  // ── atop 字段透传测试 ────────────────────────────────────────────────────
++
++  it should "transparently pass atop field to allowed slave" in {
++    test(new LaomaXbar(mstParams, slvMatchers, memParams, connMatrix))
++      .withAnnotations(Seq(WriteFstAnnotation, VerilatorBackendAnnotation)) { dut =>
++      // master1 → slave2（允许），发带 atop 的 AW
++      dut.io.upstream(1).aw.valid.poke(true.B)
++      dut.io.upstream(1).aw.bits.addr.poke(0x2000L.U)
++      dut.io.upstream(1).aw.bits.id.poke(2.U)
++      dut.io.upstream(1).aw.bits.atop.poke(0x23.U)  // AtomicSwap 示例编码
++      dut.io.upstream(1).aw.ready.expect(true.B)
++
++      dut.clock.step()
++
++      // downstream slave2 应收到相同的 atop
++      dut.io.downstream(2).aw.valid.expect(true.B)
++      dut.io.downstream(2).aw.bits.atop.expect(0x23.U)
++    }
++  }
++
++  // ── 读写混合测试 ─────────────────────────────────────────────────────────
++
++  it should "handle simultaneous blocked write and blocked read from same master" in {
++    test(new LaomaXbar(mstParams, slvMatchers, memParams, connMatrix))
++      .withAnnotations(Seq(WriteFstAnnotation, VerilatorBackendAnnotation)) { dut =>
++      // master0 同时发被拦截的 AW 和 AR（都到 slave2）
++      dut.io.upstream(0).aw.valid.poke(true.B)
++      dut.io.upstream(0).aw.bits.addr.poke(0x2000L.U)
++      dut.io.upstream(0).aw.bits.id.poke(1.U)
++      dut.io.upstream(0).ar.valid.poke(true.B)
++      dut.io.upstream(0).ar.bits.addr.poke(0x2000L.U)
++      dut.io.upstream(0).ar.bits.id.poke(2.U)
++      dut.io.upstream(0).ar.bits.len.poke(0.U)
++
++      // 两个通道都应该被软失败接受
++      dut.io.upstream(0).aw.ready.expect(true.B)
++      dut.io.upstream(0).ar.ready.expect(true.B)
++    }
++  }
++}
