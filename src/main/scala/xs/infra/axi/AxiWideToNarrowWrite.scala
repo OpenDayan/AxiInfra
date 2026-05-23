@@ -244,7 +244,9 @@ class AxiWideToNarrowWrite(mstParams: AxiParams, slvParams: AxiParams, buffer:In
     wq.io.enq(i).bits.strb := wmv(i)
     wq.io.enq(i).bits.user := io.uW.bits.user
     wq.io.enq(i).bits.last := io.uW.bits._last && enqLastVec(i)
+    wq.io.enq(i).bits.poison := 0.U
   }
+  require(mstParams.poisonBits == 0)
   when(io.dW.fire && !io.dW.bits._last) {
     wCounter := wCounter + 1.U
   }.elsewhen(io.dW.fire && io.dW.bits._last) {

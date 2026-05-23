@@ -21,8 +21,13 @@ package object axi {
     lockBits: Int = 1,
     qosBits: Int = 4,
     regionBits: Int = 4,
-    lastBits:Int = 1
-  )
+    lastBits:Int = 1,
+    hasAtop: Boolean = false,
+    hasPoison: Boolean = false
+  ) {
+    val atopBits = if (hasAtop) 6 else 0
+    val poisonBits = if (hasPoison) dataBits / 64 else 0
+  }
 
   case class PortParams(
     axip: AxiParams = AxiParams(),
@@ -66,7 +71,9 @@ package object axi {
       lockBits = in.map(_.lockBits).max,
       qosBits = in.map(_.qosBits).max,
       regionBits = in.map(_.regionBits).max,
-      lastBits = in.map(_.lastBits).max
+      lastBits = in.map(_.lastBits).max,
+      hasAtop = in.exists(_.hasAtop),
+      hasPoison = in.exists(_.hasPoison),
     )
   }
 
@@ -99,7 +106,9 @@ package object axi {
     val user = UInt(params.userBits.W)
   }
 
-  class AWFlit(params: AxiParams) extends AXFlit(params)
+  class AWFlit(params: AxiParams) extends AXFlit(params) {
+    val atop = UInt(params.atopBits.W)
+  }
 
   class ARFlit(params: AxiParams) extends AXFlit(params)
 
@@ -108,6 +117,7 @@ package object axi {
     val strb = UInt((params.dataBits / 8).W)
     val last = UInt(params.lastBits.W)
     val user = UInt(params.userBits.W)
+    val poison = UInt(params.poisonBits.W)
     def _last:Bool = if(params.lastBits > 0 ) last(0) else true.B
   }
 
@@ -117,6 +127,7 @@ package object axi {
     val resp = UInt(2.W)
     val last = UInt(params.lastBits.W)
     val user = UInt(params.userBits.W)
+    val poison = UInt(params.poisonBits.W)
     def _last:Bool = if(params.lastBits > 0 ) last(0) else true.B
   }
 
@@ -183,6 +194,7 @@ package object axi {
     val awqos = Output(UInt(params.qosBits.W))
     val awregion = Output(UInt(params.regionBits.W))
     val awuser = Output(UInt(params.userBits.W))
+    val awatop = Output(UInt(params.atopBits.W))
 
     val arvalid = Output(Bool())
     val arready = Input(Bool())
@@ -204,6 +216,7 @@ package object axi {
     val wstrb = Output(UInt((params.dataBits / 8).W))
     val wlast = Output(UInt(params.lastBits.W))
     val wuser = Output(UInt(params.userBits.W))
+    val wpoison = Output(UInt(params.poisonBits.W))
 
     val bvalid = Input(Bool())
     val bready = Output(Bool())
@@ -218,6 +231,7 @@ package object axi {
     val rresp = Input(UInt(2.W))
     val rlast = Input(UInt(params.lastBits.W))
     val ruser = Input(UInt(params.userBits.W))
+    val rpoison = Input(UInt(params.poisonBits.W))
 
     def <>(that: AxiBundle): Unit = AxiUtils.extConn(this, that)
   }

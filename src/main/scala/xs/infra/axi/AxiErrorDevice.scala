@@ -37,6 +37,7 @@ class AxiErrorDevice(axiParams: AxiParams) extends Module {
 
   io.axi.r.bits.data := DontCare
   io.axi.r.bits.resp := "b11".U
+  io.axi.r.bits.poison := 0.U
   if (axiParams.lenBits == 0) {
     io.axi.r.valid     := io.axi.ar.valid
     io.axi.ar.ready    := io.axi.r.ready

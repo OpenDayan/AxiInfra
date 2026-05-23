@@ -260,6 +260,8 @@ class AxiWideToNarrowRead(mstParams: AxiParams, slvParams: AxiParams, buffer:Int
   io.uR.bits.user            := ruser
   io.uR.bits.resp            := rresp
   io.uR.valid                := rq.io.deq.valid && (mergeDone || rlast || noMrgRFire)
+  io.uR.bits.poison          := 0.U
+  require(mstParams.poisonBits == 0)
 
 /* 
  * Assertion
