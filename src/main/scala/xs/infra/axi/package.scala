@@ -21,7 +21,8 @@ package object axi {
     lockBits: Int = 1,
     qosBits: Int = 4,
     regionBits: Int = 4,
-    lastBits:Int = 1
+    lastBits:Int = 1,
+    atomicBits: Int = 6
   )
 
   case class PortParams(
@@ -59,6 +60,7 @@ package object axi {
       lockBits = in.map(_.lockBits).max,
       qosBits = in.map(_.qosBits).max,
       regionBits = in.map(_.regionBits).max,
+      atomicBits = in.map(_.atomicBits).max,
     )
   }
 
@@ -91,7 +93,9 @@ package object axi {
     val user = UInt(params.userBits.W)
   }
 
-  class AWFlit(params: AxiParams) extends AXFlit(params)
+  class AWFlit(params: AxiParams) extends AXFlit(params) {
+    val atop = UInt(params.atomicBits.W)
+  }
 
   class ARFlit(params: AxiParams) extends AXFlit(params)
 
