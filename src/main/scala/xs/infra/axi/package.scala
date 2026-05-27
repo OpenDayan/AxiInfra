@@ -179,6 +179,7 @@ package object axi {
     val awqos = Output(UInt(params.qosBits.W))
     val awregion = Output(UInt(params.regionBits.W))
     val awuser = Output(UInt(params.userBits.W))
+    val awatop = Output(UInt(params.atomicBits.W))
 
     val arvalid = Output(Bool())
     val arready = Input(Bool())
