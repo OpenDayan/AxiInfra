@@ -14,10 +14,16 @@ case class AxiSubsysParams(
   slvp:Seq[PortParams] = Seq(),
   mstp:Seq[PortParams] = Seq(),
   memp:Seq[PortParams] = Seq(),
-  internalDataBits:Int = 256
+  internalDataBits:Int = 256,
+  connMatrix: Seq[Seq[Boolean]] = Nil
 )
 
-class AxiSubsysXbar(mstParams:Seq[AxiParams], slvMatchers:Seq[UInt => Bool], memParams: Seq[PortParams]) extends BaseAxiXbar(mstParams, memParams) {
+class AxiSubsysXbar(
+  mstParams: Seq[AxiParams],
+  slvMatchers: Seq[UInt => Bool],
+  memParams: Seq[PortParams],
+  connMatrix: Seq[Seq[Boolean]] = Nil
+) extends BaseAxiXbar(mstParams, memParams, connMatrix) {
   override val slvMatchersSeq = slvMatchers
   require(slvMatchersSeq.size == memParams.size)
   initialize()
@@ -50,7 +56,12 @@ class AxiSubsysTop(implicit p:Parameters) extends RawModule with ImplicitClock w
     (adpt.m_axi, s_axi, s_clk, s_rst)
   }
 
-  private val xbar = Module(new AxiSubsysXbar(slvs.map(_._1.params), (subsysP.mstp ++ subsysP.memp).map(_.addr.test), (subsysP.mstp ++ subsysP.memp)))
+  private val xbar = Module(new AxiSubsysXbar(
+    slvs.map(_._1.params),
+    (subsysP.mstp ++ subsysP.memp).map(_.addr.test),
+    subsysP.mstp ++ subsysP.memp,
+    subsysP.connMatrix
+  ))
   xbar.io.upstream.zip(slvs.map(_._1)).foreach({ case(a, b) => a <> b })
 
   private val mstPs = xbar.io.downstream.take(subsysP.mstp.size)

@@ -55,6 +55,8 @@ abstract class BaseAxiXbar(
   private val connectedSlavesByMaster = mstParams.indices.map { master =>
     memParams.indices.filter(slave => routeConnectivity(master)(slave))
   }
+  private val decErrHandlers = mstParams.map(params => Module(new DecErrHandler(params)))
+  private val decErrRHandlers = mstParams.map(params => Module(new DecErrRHandler(params)))
 
   lazy val io = IO(new Bundle {
     val upstream = MixedVec(mstParams.map(params => Flipped(new AxiBundle(params))))
@@ -155,14 +157,28 @@ abstract class BaseAxiXbar(
       }
     }
     for(midx <- mstParams.indices) {
-      val matchedSlaves = addrMatchSlvs(io.upstream(midx).aw.bits.addr)
+      val wreq = io.upstream(midx).aw
+      val matchedSlaves = addrMatchSlvs(wreq.bits.addr)
+      val decErr = decErrHandlers(midx)
+      val blockedHit = memParams.indices.map(slave =>
+        matchedSlaves(slave) && !routeConnectivity(midx)(slave).B
+      ).reduce(_ || _)
+      val normalHasPendingAW = wSlvOrderVec(midx).io.deq.valid
       wSlvOrderVec(midx).io.enq.bits := VecInit(
         connectedSlavesByMaster(midx).map(slave => matchedSlaves(slave))
       ).asUInt
-      wSlvOrderVec(midx).io.enq.valid := io.upstream(midx).aw.valid && Cat(awDnStrmRdyMat(midx)).orR
+      wSlvOrderVec(midx).io.enq.valid := wreq.valid && Cat(awDnStrmRdyMat(midx)).orR
       wSlvOrderVec(midx).io.deq.ready := io.upstream(midx).w.fire && io.upstream(midx).w.bits._last
-      io.upstream(midx).aw.ready := io.upstream(midx).aw.valid && Cat(awDnStrmRdyMat(midx)).orR && wSlvOrderVec(midx).io.enq.ready
-      io.upstream(midx).w.ready := io.upstream(midx).w.valid && Cat(wDnStrmRdyMat(midx)).orR
+      decErr.io.aw.valid := wreq.valid && blockedHit
+      decErr.io.aw.bits := wreq.bits
+      decErr.io.w.valid := io.upstream(midx).w.valid && !normalHasPendingAW
+      decErr.io.w.bits := io.upstream(midx).w.bits
+      io.upstream(midx).aw.ready :=
+        (wreq.valid && Cat(awDnStrmRdyMat(midx)).orR && wSlvOrderVec(midx).io.enq.ready) ||
+          (decErr.io.aw.ready && blockedHit && wreq.valid)
+      io.upstream(midx).w.ready :=
+        (io.upstream(midx).w.valid && Cat(wDnStrmRdyMat(midx)).orR) ||
+          (decErr.io.w.ready && !normalHasPendingAW)
     }
   }
 
@@ -200,7 +216,17 @@ abstract class BaseAxiXbar(
       }
     }
     for(midx <- mstParams.indices) {
-      io.upstream(midx).ar.ready := io.upstream(midx).ar.valid && Cat(arDnStrmRdyMat(midx)).orR
+      val rreq = io.upstream(midx).ar
+      val matchedSlaves = addrMatchSlvs(rreq.bits.addr)
+      val decErrR = decErrRHandlers(midx)
+      val blockedHit = memParams.indices.map(slave =>
+        matchedSlaves(slave) && !routeConnectivity(midx)(slave).B
+      ).reduce(_ || _)
+      decErrR.io.ar.valid := rreq.valid && blockedHit
+      decErrR.io.ar.bits := rreq.bits
+      io.upstream(midx).ar.ready :=
+        (rreq.valid && Cat(arDnStrmRdyMat(midx)).orR) ||
+          (decErrR.io.ar.ready && blockedHit && rreq.valid)
     }
   }
 
@@ -216,7 +242,7 @@ abstract class BaseAxiXbar(
         Module(
           new ResetRRArbiter(
             new BFlit(mstParams(midx)),
-            connectedSlaves.size
+            connectedSlaves.size + 1
           )
         )
       }
@@ -237,6 +263,7 @@ abstract class BaseAxiXbar(
           assert(PopCount(bUpStrmRdyMat(sidx)) <= 1.U, s"B channel upstream ready matrix error! @ slave $sidx row $midx")
         }
       }
+      arb.io.in(connectedSlaves.size) <> decErrHandlers(midx).io.b
     }
     for(sidx <- slvParams.indices) {
       io.downstream(sidx).b.ready := io.downstream(sidx).b.valid && Cat(bUpStrmRdyMat(sidx)).orR
@@ -255,7 +282,7 @@ abstract class BaseAxiXbar(
         Module(
           new ResetRRArbiter(
             new RFlit(mstParams(midx)),
-            connectedSlaves.size
+            connectedSlaves.size + 1
           )
         )
       }
@@ -277,6 +304,7 @@ abstract class BaseAxiXbar(
           assert(PopCount(rUpStrmRdyMat(sidx)) <= 1.U, s"R channel upstream ready matrix error! @ slave $sidx row $midx")
         }
       }
+      arb.io.in(connectedSlaves.size) <> decErrRHandlers(midx).io.r
     }
     for(sidx <- slvParams.indices) {
       io.downstream(sidx).r.ready := io.downstream(sidx).r.valid && Cat(rUpStrmRdyMat(sidx)).orR
