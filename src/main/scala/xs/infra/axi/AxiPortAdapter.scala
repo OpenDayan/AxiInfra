@@ -59,7 +59,7 @@ class AxiInPortAdapter(port: PortParams, outDataBits: Int)(implicit p: Parameter
       val asyncSrc = withClockAndReset(s_clk, s_rst) { Module(new AxiAsyncSource(inP, port.async.get)) }
       val asyncSink = withClockAndReset(m_clk, m_rst) { Module(new AxiAsyncSink(inP, port.async.get)) }
       val reorder = withClockAndReset(m_clk, m_rst) { Module(new AxiReorder(inP, reorderDepth)) }
-      val cvt = withClockAndReset(m_clk, m_rst) { Module(new AxiNarrowToWide(inP, outP, cvtBuffer)) }
+      val cvt = withClockAndReset(m_clk, m_rst) { Module(new AxiNarrowToWideV2(inP, outP, cvtBuffer)) }
       asyncSrc.suggestName("async_src")
       asyncSink.suggestName("async_sink")
       reorder.suggestName("reorder")
@@ -71,7 +71,7 @@ class AxiInPortAdapter(port: PortParams, outDataBits: Int)(implicit p: Parameter
       m_axi <> cvt.io.slv
     } else {
       val reorder = withClockAndReset(s_clk, s_rst) { Module(new AxiReorder(inP, reorderDepth)) }
-      val cvt = withClockAndReset(s_clk, s_rst) { Module(new AxiNarrowToWide(inP, outP, cvtBuffer)) }
+      val cvt = withClockAndReset(s_clk, s_rst) { Module(new AxiNarrowToWideV2(inP, outP, cvtBuffer)) }
       reorder.suggestName("reorder")
       cvt.suggestName("cvt")
       reorder.io.mst <> pipe.io.out
@@ -160,7 +160,7 @@ class AxiOutPortAdapter(axiP: AxiParams, port: PortParams) extends RawModule {
     }
   } else if (axiP.dataBits < outP.dataBits) noPrefix {
     // narrow -> wide: CDC on narrow side, then convert on m_clk
-    val cvt = withClockAndReset(m_clk, m_rst) { Module(new AxiNarrowToWide(axiP, midP, cvtBuffer)) }
+    val cvt = withClockAndReset(m_clk, m_rst) { Module(new AxiNarrowToWideV2(axiP, midP, cvtBuffer)) }
     cvt.suggestName("cvt")
     if (cdc) {
       val asyncSrc = withClockAndReset(s_clk, s_rst) { Module(new AxiAsyncSource(axiP, port.async.get)) }

@@ -14,6 +14,11 @@ abstract class BaseAxiXbar(
 ) extends Module {
   def slvMatchersSeq: Seq[AXFlit => Bool]
 
+  /** A default slave is selected when no connected non-default matcher hits.
+    * Every master must be connected to it.
+    */
+  def defaultSlave: Option[Int] = None
+
   def axMatchSlvs(ax: AXFlit): UInt = {
     val hits: Vec[Bool] = VecInit(slvMatchersSeq.map { slv =>
       slv(ax)
@@ -41,6 +46,12 @@ abstract class BaseAxiXbar(
     for (slave <- 0 until slvSize) {
       require(routes.exists(_(slave)), s"AXI slave $slave has no master")
     }
+    defaultSlave.foreach { slave =>
+      require(slave >= 0 && slave < slvSize, s"AXI default slave $slave is out of range")
+      routes.zipWithIndex.foreach { case (row, master) =>
+        require(row(slave), s"AXI master $master cannot reach default slave $slave")
+      }
+    }
     routes
   }
 
@@ -50,6 +61,16 @@ abstract class BaseAxiXbar(
   private lazy val connectedSlavesByMaster = mstParams.indices.map { master =>
     slvParams.indices.filter(slave => routeConnectivity(master)(slave))
   }
+
+  private def routeMatches(master: Int, slave: Int, ax: AXFlit): Bool =
+    defaultSlave match {
+      case Some(default) if slave == default =>
+        !connectedSlavesByMaster(master)
+          .filterNot(_ == default)
+          .map(slvMatchersSeq(_)(ax))
+          .foldLeft(false.B)(_ || _)
+      case _ => slvMatchersSeq(slave)(ax)
+    }
 
   private def axSelFunc(self: AXFlit, other: AXFlit): Bool = self.qos.andR || !other.qos.andR
 
@@ -119,12 +140,12 @@ abstract class BaseAxiXbar(
         val wreq     = io.upstream(midx).aw
         val ain      = arb.io.in(arbiterInput)
         val routeBit = connectedSlavesByMaster(midx).indexOf(sidx)
-        ain.valid := wreq.valid && slvMatchersSeq(sidx)(wreq.bits) && wSlvOrderVec(midx).io.enq.ready
+        ain.valid := wreq.valid && routeMatches(midx, sidx, wreq.bits) && wSlvOrderVec(midx).io.enq.ready
         ain.bits  := wreq.bits
         if (mstSize > 1) {
           ain.bits.id := Cat(midx.U(extraIdBits.W), wreq.bits.id.asTypeOf(UInt(mstMaxIdBits.W)))
         }
-        awDnStrmRdyMat(midx)(sidx) := ain.ready && slvMatchersSeq(sidx)(wreq.bits)
+        awDnStrmRdyMat(midx)(sidx) := ain.ready && routeMatches(midx, sidx, wreq.bits)
         wDnStrmRdyMat(midx)(sidx) := wQueue.io.enq.ready &&
           recordQueue.io.deq.valid && recordQueue.io.deq.bits(arbiterInput) &&
           wSlvOrderVec(midx).io.deq.valid && wSlvOrderVec(midx).io.deq.bits(routeBit)
@@ -138,9 +159,10 @@ abstract class BaseAxiXbar(
     }
 
     for (midx <- mstParams.indices) {
-      val matchedSlaves = axMatchSlvs(io.upstream(midx).aw.bits)
       wSlvOrderVec(midx).io.enq.bits := VecInit(
-        connectedSlavesByMaster(midx).map(matchedSlaves(_))
+        connectedSlavesByMaster(midx).map { slave =>
+          routeMatches(midx, slave, io.upstream(midx).aw.bits)
+        }
       ).asUInt
       wSlvOrderVec(midx).io.enq.valid := io.upstream(midx).aw.valid && Cat(awDnStrmRdyMat(midx)).orR
       wSlvOrderVec(midx).io.deq.ready := io.upstream(midx).w.fire && io.upstream(midx).w.bits._last
@@ -167,12 +189,12 @@ abstract class BaseAxiXbar(
       connectedMasters.zipWithIndex.foreach { case (midx, arbiterInput) =>
         val rreq = io.upstream(midx).ar
         val ain  = arb.io.in(arbiterInput)
-        ain.valid := rreq.valid && slvMatchersSeq(sidx)(rreq.bits)
+        ain.valid := rreq.valid && routeMatches(midx, sidx, rreq.bits)
         ain.bits  := rreq.bits
         if (mstSize > 1) {
           ain.bits.id := Cat(midx.U(extraIdBits.W), rreq.bits.id.asTypeOf(UInt(mstMaxIdBits.W)))
         }
-        arDnStrmRdyMat(midx)(sidx) := ain.ready && slvMatchersSeq(sidx)(rreq.bits)
+        arDnStrmRdyMat(midx)(sidx) := ain.ready && routeMatches(midx, sidx, rreq.bits)
         when(rreq.valid) {
           assert(PopCount(arDnStrmRdyMat(midx)) <= 1.U, s"AR channel downstream ready matrix error! @ master $midx row $sidx")
         }

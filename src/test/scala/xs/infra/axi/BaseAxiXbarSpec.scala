@@ -10,11 +10,27 @@ private class StaticConnectivityXbar extends BaseAxiXbar(
     Seq(true, false),
     Seq(false, true)
   )
-) {
+) with RequireAsyncReset {
   override val slvMatchersSeq: Seq[AXFlit => Bool] = Seq(
     ax => !ax.addr(8),
     ax => ax.addr(8)
   )
+
+  initialize()
+}
+
+private class DefaultConnectivityXbar extends BaseAxiXbar(
+  mstParams = Seq.fill(2)(AxiParams(addrBits = 16, idBits = 2, userBits = 1, dataBits = 64)),
+  connectivity = Seq(
+    Seq(true, true),
+    Seq(false, true)
+  )
+) with RequireAsyncReset {
+  override val slvMatchersSeq: Seq[AXFlit => Bool] = Seq(
+    ax => !ax.addr(8),
+    _ => false.B
+  )
+  override val defaultSlave = Some(1)
 
   initialize()
 }
@@ -36,7 +52,7 @@ class BaseAxiXbarSpec extends AnyFlatSpec with ChiselSim {
     ax.user.poke(0.U)
   }
 
-  private def idleInputs(dut: StaticConnectivityXbar): Unit = {
+  private def idleInputs(dut: BaseAxiXbar): Unit = {
     dut.io.upstream.foreach { upstream =>
       upstream.aw.valid.poke(false.B)
       pokeAx(upstream.aw.bits, 0)
@@ -96,6 +112,32 @@ class BaseAxiXbarSpec extends AnyFlatSpec with ChiselSim {
       master1.ar.valid.poke(true.B)
       pokeAx(master1.ar.bits, 0x100)
       master1.ar.ready.expect(true.B)
+    }
+  }
+
+  it should "route a disconnected explicit match to the default slave" in {
+    simulate(new DefaultConnectivityXbar) { dut =>
+      idleInputs(dut)
+      dut.reset.poke(true.B)
+      dut.clock.step(2)
+      dut.reset.poke(false.B)
+
+      val master = dut.io.upstream(1)
+      master.aw.valid.poke(true.B)
+      pokeAx(master.aw.bits, 0x000)
+      master.aw.ready.expect(true.B)
+      dut.clock.step()
+      master.aw.valid.poke(false.B)
+      dut.io.downstream(0).aw.valid.expect(false.B)
+      dut.io.downstream(1).aw.valid.expect(true.B)
+
+      master.ar.valid.poke(true.B)
+      pokeAx(master.ar.bits, 0x000)
+      master.ar.ready.expect(true.B)
+      dut.clock.step()
+      master.ar.valid.poke(false.B)
+      dut.io.downstream(0).ar.valid.expect(false.B)
+      dut.io.downstream(1).ar.valid.expect(true.B)
     }
   }
 }
