@@ -17,11 +17,6 @@ case class AxiSubsysParams(
   internalDataBits:Int = 256
 )
 
-class AxiSubsysXbar(mstParams:Seq[AxiParams], slvMatchers:Seq[AXFlit => Bool]) extends BaseAxiXbar(mstParams) {
-  override val slvMatchersSeq = slvMatchers
-  initialize()
-}
-
 class AxiSubsysTop(implicit p:Parameters) extends RawModule with ImplicitClock with ImplicitReset {
   private val subsysP = p(AxiSubsysParamsKey)
   val clock = IO(Input(Clock())).suggestName("clock")
@@ -49,9 +44,9 @@ class AxiSubsysTop(implicit p:Parameters) extends RawModule with ImplicitClock w
     (adpt.m_axi, s_axi, s_clk, s_rst)
   }
 
-  private val xbar = Module(new AxiSubsysXbar(
-    slvs.map(_._1.params),
-    (subsysP.mstp ++ subsysP.memp).map(p => (ax: AXFlit) => p.addr.test(ax.addr))
+  private val xbar = Module(new BaseAxiXbar(
+    mstParams = slvs.map(_._1.params),
+    slvMatchers = (subsysP.mstp ++ subsysP.memp).map(p => (ax: AXFlit) => p.addr.test(ax.addr))
   ))
   xbar.io.upstream.zip(slvs.map(_._1)).foreach({ case(a, b) => a <> b })
 

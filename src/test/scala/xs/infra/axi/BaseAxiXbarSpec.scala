@@ -6,34 +6,22 @@ import org.scalatest.flatspec.AnyFlatSpec
 
 private class StaticConnectivityXbar extends BaseAxiXbar(
   mstParams = Seq.fill(2)(AxiParams(addrBits = 16, idBits = 2, userBits = 1, dataBits = 64)),
+  slvMatchers = Seq(ax => !ax.addr(8), ax => ax.addr(8)),
   connectivity = Seq(
     Seq(true, false),
     Seq(false, true)
   )
-) with RequireAsyncReset {
-  override val slvMatchersSeq: Seq[AXFlit => Bool] = Seq(
-    ax => !ax.addr(8),
-    ax => ax.addr(8)
-  )
-
-  initialize()
-}
+) with RequireAsyncReset
 
 private class DefaultConnectivityXbar extends BaseAxiXbar(
   mstParams = Seq.fill(2)(AxiParams(addrBits = 16, idBits = 2, userBits = 1, dataBits = 64)),
+  slvMatchers = Seq(ax => !ax.addr(8), _ => false.B),
   connectivity = Seq(
     Seq(true, true),
     Seq(false, true)
-  )
-) with RequireAsyncReset {
-  override val slvMatchersSeq: Seq[AXFlit => Bool] = Seq(
-    ax => !ax.addr(8),
-    _ => false.B
-  )
-  override val defaultSlave = Some(1)
-
-  initialize()
-}
+  ),
+  defaultSlave = Some(1)
+) with RequireAsyncReset
 
 class BaseAxiXbarSpec extends AnyFlatSpec with ChiselSim {
   behavior of "BaseAxiXbar static connectivity"
